@@ -9,7 +9,9 @@ import os
 import signal
 import subprocess
 import time
+import urllib.error
 import urllib.request
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -87,13 +89,20 @@ class VLLMServer:
         )
 
 
-def _http_json(method: str, url: str, payload: dict | None = None, timeout: int = 60) -> dict:
+def _http_json(
+    method: str,
+    url: str,
+    payload: dict | None = None,
+    timeout: int = 60,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> dict:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     request = urllib.request.Request(
         url,
         data=data,
         method=method,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **(headers or {})},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         body = response.read()
@@ -122,10 +131,15 @@ def start_server(
     load_format: str,
     logging_level: str,
     gpu_memory_utilization: float = 0.9,
+    *,
+    enable_weight_sync: bool = True,
 ) -> subprocess.Popen:
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = str(gpu)
-    env["VLLM_SERVER_DEV_MODE"] = "1"
+    if enable_weight_sync:
+        env["VLLM_SERVER_DEV_MODE"] = "1"
+    else:
+        env.pop("VLLM_SERVER_DEV_MODE", None)
     env["VLLM_LOGGING_LEVEL"] = logging_level
     command = [
         "vllm",
@@ -144,25 +158,36 @@ def start_server(
         str(seed),
         "--tensor-parallel-size",
         "1",
-        "--weight-transfer-config",
-        json.dumps({"backend": "nccl"}),
         "--load-format",
         load_format,
     ]
+    if enable_weight_sync:
+        command.extend(["--weight-transfer-config", json.dumps({"backend": "nccl"})])
     logger.info("Starting vLLM server: %s", " ".join(command))
     return subprocess.Popen(command, env=env, start_new_session=True)
 
 
-def wait_for_server(base_url: str, process: subprocess.Popen | None, timeout: int) -> None:
+def wait_for_server(
+    base_url: str,
+    process: subprocess.Popen | None,
+    timeout: int,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> None:
+    request = urllib.request.Request(f"{base_url.rstrip('/')}/health", headers=dict(headers or {}))
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process is not None and process.poll() is not None:
             raise RuntimeError(f"vLLM server exited early with code {process.returncode}.")
         try:
-            with urllib.request.urlopen(f"{base_url}/health", timeout=5):
+            with urllib.request.urlopen(request, timeout=5):
                 return
+        except urllib.error.HTTPError as error:
+            if error.code in (401, 403):
+                raise
         except OSError:
-            time.sleep(2)
+            pass
+        time.sleep(2)
     raise TimeoutError(f"Timed out waiting for vLLM server at {base_url}.")
 
 
@@ -183,6 +208,9 @@ def generate_completions(
     prompts: list[str],
     sampling_params: dict,
     batch_size: int | None = None,
+    *,
+    headers: Mapping[str, str] | None = None,
+    on_batch_complete: Callable[[int, int], None] | None = None,
 ) -> list[VLLMCompletion]:
     if batch_size is not None and batch_size <= 0:
         raise ValueError("batch_size must be positive.")
@@ -192,12 +220,14 @@ def generate_completions(
         prompt_batches = [prompts[start : start + batch_size] for start in range(0, len(prompts), batch_size)]
 
     completions = []
+    completed_prompts = 0
     for prompt_batch in prompt_batches:
         payload = {
             "model": model_id,
             "prompt": prompt_batch,
             "temperature": sampling_params["temperature"],
-            "max_tokens": sampling_params["max_tokens"],
+            "top_p": sampling_params.get("top_p", 1.0),
+            "max_tokens": sampling_params.get("max_tokens", 512),
             "n": sampling_params["n"],
             "seed": sampling_params["seed"],
             "return_token_ids": True,
@@ -206,7 +236,9 @@ def generate_completions(
             payload["stop"] = sampling_params["stop"]
             payload["include_stop_str_in_output"] = sampling_params.get("include_stop_str_in_output", False)
 
-        response = _http_json("POST", f"{vllm_base_url}/v1/completions", payload, timeout=3600)
+        response = _http_json(
+            "POST", f"{vllm_base_url.rstrip('/')}/v1/completions", payload, timeout=3600, headers=headers
+        )
         choices = sorted(response["choices"], key=lambda choice: choice["index"])
         completions.extend(
             VLLMCompletion(
@@ -216,6 +248,9 @@ def generate_completions(
             )
             for choice in choices
         )
+        completed_prompts += len(prompt_batch)
+        if on_batch_complete is not None:
+            on_batch_complete(completed_prompts, len(prompts))
     return completions
 
 
