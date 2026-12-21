@@ -24,7 +24,7 @@ def read_jsonl_data(data_path: pathlib.Path):
         return [json.loads(line) for line in f if line.strip()]
 
 
-def create_set_for_evaluation(data_path: pathlib.Path, prompt_path: pathlib.Path):
+def load_prompted_data(data_path: pathlib.Path, prompt_path: pathlib.Path):
     prompt = prompt_path.read_text(encoding="utf-8")
     data = read_jsonl_data(data_path)
 
@@ -112,7 +112,7 @@ def eval_data(
         sampling_params["stop"] = stop if stop is not None else ["</answer>"]
         sampling_params["include_stop_str_in_output"] = is_r1_prompt
 
-    eval_set = create_set_for_evaluation(data_path, prompt_path)
+    eval_set = load_prompted_data(data_path, prompt_path)
     if not eval_set:
         raise ValueError(f"No examples found in {data_path}.")
     prompts = [eval_example["formatted_item"] for eval_example in eval_set]

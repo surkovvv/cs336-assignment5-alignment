@@ -35,12 +35,12 @@ def compute_group_normalized_rewards(
 ) -> tuple[torch.Tensor, dict[str, float]]:
     reshaped_rewards = torch.reshape(raw_rewards, (-1, group_size))
     if baseline == "mean":
-        mu = reshaped_rewards.mean(dim=-1)
+        mu = reshaped_rewards.mean(dim=-1, keepdim=True)
     else:
         raise NotImplementedError
 
     if advantage_normalizer == "std":
-        normalizer = torch.std(reshaped_rewards - mu, dim=-1) + advantage_eps
+        normalizer = torch.std(reshaped_rewards - mu, dim=-1, keepdim=True) + advantage_eps
     else:
         raise NotImplementedError
 
@@ -120,10 +120,10 @@ def grpo_train_step(
         policy_log_probs = response_log_probs_dict["log_probs"].to(model.device)
 
         rollout_rewards, rewards_dict = compute_rollout_rewards(reward_fn, rollout_responses_microbatch_flatten, repeated_ground_truths_mictobatch_flatten)
-        rollout_rewards.to(model.device)
+        rollout_rewards = rollout_rewards.to(model.device)
 
         advantages, advantages_dict = compute_group_normalized_rewards(rollout_rewards, group_size, baseline, advantage_eps, advantage_normalizer)
-        advantages.to(model.device)
+        advantages = advantages.to(model.device)
 
         per_token_loss, loss_dict = compute_policy_gradient_loss(advantages, policy_log_probs, importance_reweighting_method, old_log_probs, cliprange, generation_mask)
         
