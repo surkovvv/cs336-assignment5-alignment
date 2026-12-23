@@ -10,7 +10,7 @@ def compute_rollout_rewards(
     reward_fn: Callable[[str, str], dict[str, float]],
     rollout_responses: list[str],
     repeated_ground_truths: list[str]
-) -> tuple[torch.Tensor, dict[str, float]]:
+) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
     raw_rewards = []
     format_rewards = []
     for rollout, gt in zip(rollout_responses, repeated_ground_truths):
@@ -20,7 +20,8 @@ def compute_rollout_rewards(
     
     stat_dict = {
         "mean_total_reward": sum(raw_rewards) / len(raw_rewards),
-        "mean_format_reward": sum(format_rewards) / len(format_rewards)
+        "mean_format_reward": sum(format_rewards) / len(format_rewards),
+        "format_rewards": torch.tensor(format_rewards),
     }
 
     return torch.tensor(raw_rewards), stat_dict
@@ -102,11 +103,18 @@ def grpo_train_step(
     # Loss normalization
     loss_normalization: Literal["sequence", "constant"] = "sequence",
     normalization_constant: int | None = None,
+    return_token_entropy: bool = False
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
     batch_size = len(repeated_prompts) // group_size
     micro_batch_size = batch_size // gradient_accumulation_steps
 
     micro_batch_losses = []
+    micro_batch_rewards = []
+    micro_batch_format_rewards = []
+    logging_dict = {}
+    entropy_sum = 0.0
+    response_token_count = 0
+
     for i in range(gradient_accumulation_steps):
         repeated_prompts_microbatch_flatten = repeated_prompts[i * micro_batch_size * group_size: (i + 1) * micro_batch_size* group_size]
         rollout_responses_microbatch_flatten = rollout_responses[i * micro_batch_size* group_size: (i + 1) * micro_batch_size* group_size]
@@ -116,10 +124,16 @@ def grpo_train_step(
         tokenized_input = {key: value.to(model.device) for key, value in tokenized_input.items()}
         generation_mask = tokenized_input["response_mask"]
 
-        response_log_probs_dict = get_response_log_probs(model, tokenized_input["input_ids"], labels=tokenized_input["labels"], return_token_entropy=False)
+        response_log_probs_dict = get_response_log_probs(model, tokenized_input["input_ids"], labels=tokenized_input["labels"], return_token_entropy=return_token_entropy)
         policy_log_probs = response_log_probs_dict["log_probs"].to(model.device)
+        if return_token_entropy:
+            token_entropy = response_log_probs_dict["token_entropy"].detach()
+            entropy_sum = entropy_sum + token_entropy.masked_fill(~generation_mask.bool(), 0).sum(dtype=torch.float32)
+            response_token_count = response_token_count + generation_mask.sum()
 
         rollout_rewards, rewards_dict = compute_rollout_rewards(reward_fn, rollout_responses_microbatch_flatten, repeated_ground_truths_mictobatch_flatten)
+        micro_batch_rewards.append(rollout_rewards)
+        micro_batch_format_rewards.append(rewards_dict["format_rewards"])
         rollout_rewards = rollout_rewards.to(model.device)
 
         advantages, advantages_dict = compute_group_normalized_rewards(rollout_rewards, group_size, baseline, advantage_eps, advantage_normalizer)
@@ -138,9 +152,14 @@ def grpo_train_step(
         micro_batch_losses.append(microbatch_loss)
     
     if max_grad_norm is not None:
-        clip_grad_norm_(model.parameters(), max_grad_norm)
+        logging_dict["grad_norm"] = clip_grad_norm_(model.parameters(), max_grad_norm)
     
     optimizer.step()
     optimizer.zero_grad()
 
-    return sum([loss.detach() for loss in micro_batch_losses]), {}
+    logging_dict["rollout_rewards"] = torch.cat(micro_batch_rewards)
+    logging_dict["rollout_format_rewards"] = torch.cat(micro_batch_format_rewards)
+    if return_token_entropy:
+        logging_dict["entropy"] = entropy_sum / response_token_count.clamp_min(1)
+
+    return sum([loss.detach() for loss in micro_batch_losses]), logging_dict
